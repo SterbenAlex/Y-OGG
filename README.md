@@ -39,7 +39,10 @@ Y-OGG\
 
 Программа передаёт его в yt-dlp как `--cookies` (YouTube / SoundCloud / видео VK). Для **аудио VK** тот же файл читается самой программой (заголовок Cookie). **Браузерные cookies сама не забирает.** Значения cookies никогда не пишутся в лог и не коммитятся.
 
-- **YouTube**: при 403 пробуются `player_client` web → ios → android, плюс `--force-ipv4`. Cookies помогают, если Google режет анонимные запросы.
+- **YouTube**: сначала клиенты yt-dlp по умолчанию, затем запасные `player_client` `web_embedded,default` → `web_embedded` → `tv`, затем те же варианты с `-f b/bv*+ba/ba/b`. (Раньше принудительно шли `web → ios → android`; с декабря 2026 они отдают только раскадровки — «Requested format is not available».)
+- **JS-движок для YouTube**: yt-dlp нужен Deno/Node/Bun/QuickJS, чтобы решать проверки YouTube. Y-OGG ищет `deno`/`node` в `bin`, рядом с программой и в PATH (с проверкой версии). Если ничего нет — один раз скачивает портативный Deno с GitHub в `bin\deno.exe` (`YOGG_NO_DENO_DOWNLOAD=1` отключает).
+- **yt-dlp**: если версия старше 2026.11.01, перед скачиванием с YouTube программа один раз запускает `yt-dlp -U` (`YOGG_NO_YTDLP_UPDATE=1` отключает).
+- Cookies помогают, если YouTube пишет «Sign in to confirm you're not a bot».
 - **SoundCloud**: тот же пайплайн yt-dlp.
 - **VK audio** (`vk.com/audio…`, `vk.ru/audioOWNER_ID_TRACK_ID[_hash]`): **нужен cookies.txt**. yt-dlp здесь не используется — у него только видео-экстракторы VK, ссылка `/audio619_…` падает как `Unsupported URL`. Y-OGG делает POST на `al_audio.php` (`act=reload_audios` / `reload_audio`) с сессией из cookies и пишет MP3 через ffmpeg. Без файла или с мёртвой сессией будет ошибка на русском, без дампа секретов.
 - **VK video** (`vk.com/video…`, vkvideo): по-прежнему yt-dlp + cookies.

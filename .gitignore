@@ -3,6 +3,9 @@ Finished/
 Downloads/
 bin/*.exe
 bin/yt-dlp*
+bin/deno*
+bin/node*
+bin/*.part
 bin/ffmpeg*
 bin/ffprobe*
 bin/_internal/

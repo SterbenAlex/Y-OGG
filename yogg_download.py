@@ -9,12 +9,15 @@ yt-dlp VK extractors are video-only — /audioOWNER_ID_TRACK_ID is handled here.
 from __future__ import annotations
 
 import html
+import io
 import json
+import shutil
 import os
 import re
 import subprocess
 import sys
 import ssl
+import zipfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,13 +30,25 @@ from y_ogg import (
     YoggError,
     find_exe,
     require_tools,
+    _decode,
     run_cmd,
     safe_stem,
     tail,
     yogg_root,
 )
 
-PLAYER_CLIENTS = ("web", "ios", "android")
+# YouTube client fallbacks (tried in order after yt-dlp's own default clients).
+# Forcing web/ios/android first broke downloads in Dec 2026: those clients now
+# return only storyboards ("Requested format is not available") or
+# "The page needs to be reloaded". web_embedded still serves formats.
+YOUTUBE_FALLBACKS: tuple[tuple[str, list[str]], ...] = (
+    ("web_embedded+default", ["--extractor-args", "youtube:player_client=web_embedded,default"]),
+    ("web_embedded", ["--extractor-args", "youtube:player_client=web_embedded"]),
+    ("tv", ["--extractor-args", "youtube:player_client=tv"]),
+)
+# yt-dlp older than this cannot solve current YouTube JS challenges reliably.
+MIN_YTDLP_VERSION = "2026.11.01"
+DENO_RELEASE_BASE = "https://github.com/denoland/deno/releases/latest/download/"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PCT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
 
@@ -307,6 +322,158 @@ def _looks_like_no_js_runtime(log: str) -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# JavaScript runtime for YouTube (Deno / Node / Bun / QuickJS)
+# ---------------------------------------------------------------------------
+
+# yt-dlp needs a JS runtime to solve YouTube challenges (n / signature).
+# Without one YouTube often returns only storyboards.
+_JS_RUNTIMES: tuple[tuple[str, tuple[str, ...], tuple[int, ...]], ...] = (
+    ("deno", ("deno",), (2, 3, 0)),
+    ("node", ("node", "nodejs"), (22, 0, 0)),
+    ("bun", ("bun",), (1, 2, 11)),
+    ("quickjs", ("qjs", "quickjs"), (0, 0, 0)),
+)
+_JS_CACHE: dict[str, tuple[str, Path] | None] = {}
+
+
+def _js_search_dirs() -> list[Path]:
+    from y_ogg import _bin_dirs
+
+    dirs = list(_bin_dirs())
+    home = Path.home()
+    dirs += [home / ".deno" / "bin", home / ".bun" / "bin"]
+    if os.name == "nt":
+        for env in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(env)
+            if base:
+                dirs += [Path(base) / "Programs" / "deno", Path(base) / "deno", Path(base) / "nodejs"]
+    return dirs
+
+
+def _runtime_version(exe: Path) -> tuple[int, ...] | None:
+    try:
+        proc = run_cmd([str(exe), "--version"], timeout=15)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    blob = (_decode(proc.stdout) + " " + _decode(proc.stderr)).strip()
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", blob)
+    if not m:
+        return None
+    return tuple(int(x or 0) for x in m.groups())
+
+
+def find_js_runtime() -> tuple[str, Path] | None:
+    """Return (runtime_name, exe) of a JS runtime yt-dlp can use, or None."""
+    if "rt" in _JS_CACHE:
+        return _JS_CACHE["rt"]
+    found: tuple[str, Path] | None = None
+    ext = ".exe" if os.name == "nt" else ""
+    dirs = _js_search_dirs()
+    for name, stems, min_ver in _JS_RUNTIMES:
+        cands: list[Path] = []
+        for d in dirs:
+            for stem in stems:
+                cands.append(d / f"{stem}{ext}")
+        for stem in stems:
+            w = shutil.which(stem)
+            if w:
+                cands.append(Path(w))
+        seen: set[str] = set()
+        for c in cands:
+            key = str(c).lower()
+            if key in seen or not c.is_file():
+                continue
+            seen.add(key)
+            ver = _runtime_version(c)
+            if ver is None or ver < min_ver:
+                continue
+            found = (name, c)
+            break
+        if found:
+            break
+    _JS_CACHE["rt"] = found
+    return found
+
+
+def _deno_asset() -> str | None:
+    import platform
+
+    mach = platform.machine().lower()
+    arm = mach in ("arm64", "aarch64")
+    if os.name == "nt":
+        return "deno-aarch64-pc-windows-msvc.zip" if arm else "deno-x86_64-pc-windows-msvc.zip"
+    if sys.platform == "darwin":
+        return "deno-aarch64-apple-darwin.zip" if arm else "deno-x86_64-apple-darwin.zip"
+    if sys.platform.startswith("linux"):
+        return "deno-aarch64-unknown-linux-gnu.zip" if arm else "deno-x86_64-unknown-linux-gnu.zip"
+    return None
+
+
+def ensure_js_runtime(
+    status: Callable[[str], None] | None = None,
+    *,
+    allow_download: bool = True,
+) -> tuple[str, Path] | None:
+    """Find a JS runtime; if none, download portable Deno into <app>/bin."""
+    rt = find_js_runtime()
+    if rt is not None or not allow_download:
+        return rt
+    if os.environ.get("YOGG_NO_DENO_DOWNLOAD"):
+        return None
+    asset = _deno_asset()
+    if not asset:
+        return None
+    log_fn = status or (lambda _m: None)
+    target_dir = yogg_root() / "bin"
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        probe = target_dir / ".write_test"
+        probe.write_bytes(b"")
+        probe.unlink()
+    except OSError:
+        target_dir = Path.home() / ".yogg" / "bin"
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+    log_fn("YouTube: скачиваю Deno (JS-движок для YouTube, ~40 МБ, один раз)…")
+    try:
+        req = urllib.request.Request(
+            DENO_RELEASE_BASE + asset, headers={"User-Agent": "Y-OGG"}
+        )
+        with urllib.request.urlopen(req, timeout=60, context=_insecure_ctx()) as resp:
+            blob = resp.read()
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            member = next(
+                (n for n in zf.namelist() if Path(n).name.lower() in ("deno", "deno.exe")),
+                None,
+            )
+            if member is None:
+                return None
+            data = zf.read(member)
+        exe = target_dir / ("deno.exe" if os.name == "nt" else "deno")
+        tmp = exe.with_name(exe.name + ".part")
+        tmp.write_bytes(data)
+        tmp.chmod(0o755)
+        tmp.replace(exe)
+    except Exception:
+        return None
+    _JS_CACHE.clear()
+    rt = find_js_runtime()
+    if rt is not None:
+        log_fn(f"YouTube: Deno установлен: {rt[1]}")
+    return rt
+
+
+def _js_runtime_args(rt: tuple[str, Path] | None) -> list[str]:
+    if rt is None:
+        return []
+    return ["--js-runtimes", f"{rt[0]}:{rt[1]}"]
+
+
 def unique_path(path: Path) -> Path:
     if not path.exists():
         return path
@@ -382,7 +549,30 @@ def _error_text(host: str, log: str) -> str:
         if host == "vk":
             parts.append(_vk_cookies_hint())
     if host == "youtube":
-        if _looks_like_no_js_runtime(clean):
+        low = clean.lower()
+        if "not a bot" in low or "confirm you’re not a bot" in low or "confirm you're not a bot" in low:
+            parts.append(
+                "YouTube требует подтвердить, что вы не бот (так бывает при VPN, "
+                "частых скачиваниях или с серверных IP).\n"
+                "Положи cookies.txt (формат Netscape, экспорт из браузера, где выполнен "
+                f"вход в YouTube) рядом с программой:\n  {yogg_root() / 'cookies.txt'}\n"
+                "Либо смени VPN/сеть и попробуй позже. Обнови yt-dlp (кнопка «Обновления»)."
+            )
+        elif "n challenge solving failed" in low or "only images are available" in low \
+                or "requested format is not available" in low or "page needs to be reloaded" in low:
+            rt = find_js_runtime()
+            hint = (
+                f"JS-движок: {rt[0]} ({rt[1]})." if rt
+                else "JS-движок (Deno) не найден и не скачался. Положи deno.exe в папку bin "
+                     "рядом с программой (https://deno.com) или проверь интернет."
+            )
+            parts.append(
+                "YouTube не отдал аудиоформаты ни одному из клиентов.\n" + hint + "\n"
+                "Попробуй обновить yt-dlp (кнопка «Обновления» → «Обновить yt-dlp»). "
+                "Если не поможет — положи cookies.txt (Netscape) рядом с программой:\n"
+                f"  {yogg_root() / 'cookies.txt'}"
+            )
+        elif _looks_like_no_js_runtime(clean):
             parts.append(
                 "В логе yt-dlp: JS runtimes: none.\n"
                 "YouTube иногда требует Deno (https://deno.com). "
@@ -1156,6 +1346,76 @@ def _download_vk_audio(
     )
 
 
+def _ytdlp_version_tuple(ytdlp: Path) -> tuple[int, ...] | None:
+    try:
+        proc = run_cmd([str(ytdlp), "--version"], timeout=20)
+    except Exception:
+        return None
+    blob = (_decode(proc.stdout) + " " + _decode(proc.stderr)).strip()
+    m = re.search(r"(\d{4})\.(\d{1,2})\.(\d{1,2})", blob)
+    if not m:
+        return None
+    return tuple(int(x) for x in m.groups())
+
+
+_YTDLP_FRESH_CHECKED: set[str] = set()
+
+
+def _ensure_fresh_ytdlp(ytdlp: Path, status: Callable[[str], None]) -> Path:
+    """Update yt-dlp once per session when it is older than MIN_YTDLP_VERSION.
+
+    YouTube changes often; an old yt-dlp fails even with the right clients.
+    Failure to update is not fatal — the download is still attempted.
+    """
+    key = str(ytdlp).lower()
+    if key in _YTDLP_FRESH_CHECKED or os.environ.get("YOGG_NO_YTDLP_UPDATE"):
+        return ytdlp
+    _YTDLP_FRESH_CHECKED.add(key)
+    ver = _ytdlp_version_tuple(ytdlp)
+    min_ver = tuple(int(x) for x in MIN_YTDLP_VERSION.split("."))
+    if ver is None or ver >= min_ver:
+        return ytdlp
+    old = ".".join(f"{x:02d}" if i else str(x) for i, x in enumerate(ver))
+    status(f"yt-dlp {old} устарел — обновляю…")
+    try:
+        proc = run_cmd([str(ytdlp), "-U"], timeout=180)
+        log = (_decode(proc.stdout) + _decode(proc.stderr)).strip()
+    except Exception as exc:
+        log = str(exc)
+    try:
+        from y_ogg import _YTDLP_OK
+
+        _YTDLP_OK.clear()
+    except Exception:
+        pass
+    new = _ytdlp_version_tuple(ytdlp)
+    if new and new != ver:
+        status("yt-dlp обновлён: " + ".".join(f"{x:02d}" if i else str(x) for i, x in enumerate(new)))
+    else:
+        status("Не удалось обновить yt-dlp — пробую текущей версией. " + (log.splitlines()[-1][:120] if log else ""))
+    return ytdlp
+
+
+_PERMANENT_MARKERS = (
+    "video unavailable",
+    "this video is private",
+    "private video",
+    "has been removed",
+    "account associated with this video has been terminated",
+    "is not a valid url",
+    "unsupported url",
+    "this video is not available in your country",
+    "blocked it in your country",
+    "members-only",
+    "join this channel",
+)
+
+
+def _is_permanent_error(log: str) -> bool:
+    low = (log or "").lower()
+    return any(m in low for m in _PERMANENT_MARKERS)
+
+
 def download_audio_mp3(
     url: str,
     dest_dir: Path,
@@ -1190,19 +1450,31 @@ def download_audio_mp3(
     # ffmpeg is required to extract MP3
     require_tools()
 
-    extras: list[tuple[str, list[str]]] = [("", [])]
+    js_args: list[str] = []
     if host == "youtube":
-        extras = [
-            (c, ["--force-ipv4", "--extractor-args", f"youtube:player_client={c}"])
-            for c in PLAYER_CLIENTS
-        ]
-        # SSL EOF on some networks with IPv4-only; last try without --force-ipv4
-        extras.append(("web/auto", ["--extractor-args", "youtube:player_client=web"]))
+        ytdlp = _ensure_fresh_ytdlp(ytdlp, log_fn)
+        rt = ensure_js_runtime(log_fn)
+        js_args = _js_runtime_args(rt)
+        if rt is None:
+            log_fn("YouTube: JS-движок (Deno) не найден — часть форматов может быть недоступна.")
+        else:
+            log_fn(f"YouTube: JS-движок {rt[0]} ({rt[1].name})")
+
+    # (label, extra args, format selector or None = yt-dlp default)
+    extras: list[tuple[str, list[str], str | None]] = [("", [], None)]
+    if host == "youtube":
+        # 1) yt-dlp's own default clients; 2) client fallbacks; 3) same with a
+        # relaxed format selector in case the best audio format is broken.
+        extras = [("авто", [], None)]
+        extras += [(lbl, list(args), None) for lbl, args in YOUTUBE_FALLBACKS]
+        extras += [(lbl + ", любой формат", list(args), "b/bv*+ba/ba/b")
+                   for lbl, args in (("авто", []),) + YOUTUBE_FALLBACKS[:2]]
 
     last_log = ""
-    for i, (label, extra) in enumerate(extras):
+    all_logs: list[str] = []
+    for i, (label, extra, fmt) in enumerate(extras):
         if host == "youtube":
-            log_fn(f"YouTube: скачиваю аудио (player_client={label})…")
+            log_fn(f"YouTube: скачиваю аудио ({label})…")
         elif host == "soundcloud":
             log_fn("SoundCloud: скачиваю аудио…")
         elif host == "vk":
@@ -1211,10 +1483,14 @@ def download_audio_mp3(
             log_fn(f"Скачиваю через yt-dlp ({host_label(url)})…")
 
         cmd = _base_cmd(ytdlp, dest_dir, playlist_mode=playlist_mode)
+        cmd += js_args
         cmd += extra
+        if fmt:
+            cmd += ["-f", fmt]
         cmd.append(url)
         rc, log = _run_ytdlp(cmd, log_fn, progress)
         last_log = log
+        all_logs.append(f"=== попытка {i + 1}: {label or host} ===\n{log}")
         if rc == 0:
             path, title = _parse_after_move(log, dest_dir)
             if path is None or not path.is_file():
@@ -1244,10 +1520,21 @@ def download_audio_mp3(
                 host=host,
                 used_cookies=cookies_path() is not None,
             )
-        if host == "youtube" and i < len(extras) - 1:
-            log_fn(f"YouTube: {label} не сработал, пробую другой клиент…")
+        if _is_permanent_error(log):
+            break
+        if i < len(extras) - 1:
+            if host == "youtube":
+                log_fn(f"YouTube: «{label}» не сработал, пробую другой вариант…")
             continue
         break
+
+    if len(all_logs) > 1:
+        # Show the last attempt plus a short trace of earlier ones.
+        earlier = "\n".join(
+            ln for chunk in all_logs[:-1] for ln in chunk.splitlines()
+            if ln.startswith("===") or ln.startswith("ERROR")
+        )
+        last_log = (earlier + "\n\n" + all_logs[-1]).strip()
 
     if host == "vk":
         raise YoggError(
