@@ -1,0 +1,177 @@
+name: Build Windows release
+
+on:
+  push:
+    tags:
+      - "1.*"
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build/release (e.g. 1.5.0). Empty = build only."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Decide version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="${{ inputs.version }}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          APP=$(python -c "import y_ogg; print(y_ogg.APP_VERSION)")
+          echo "App version constant: $APP ; release version: $V"
+          if [[ -n "$V" && "$APP" != "$V" ]]; then
+            echo "::error::APP_VERSION ($APP) does not match release version ($V)"
+            exit 1
+          fi
+
+      - name: Fetch bundled tools from the 1.4.0 release (ffmpeg, ffprobe, yt-dlp, readme)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p prev bin
+          gh release download 1.4.0 -R "$GITHUB_REPOSITORY" -p Y-OGG.zip -D prev
+          python - <<'PY'
+          import zipfile, shutil
+          from pathlib import Path
+          z = zipfile.ZipFile("prev/Y-OGG.zip")
+          want = {
+              "bin/ffmpeg.exe": "bin/ffmpeg.exe",
+              "bin/ffprobe.exe": "bin/ffprobe.exe",
+              "bin/yt-dlp.exe": "bin/yt-dlp.exe",
+          }
+          for info in z.infolist():
+              name = info.filename
+              if not info.flag_bits & 0x800:
+                  raw = name.encode("cp437", errors="replace")
+                  for enc in ("utf-8", "cp866"):
+                      try:
+                          name = raw.decode(enc)
+                          break
+                      except UnicodeDecodeError:
+                          continue
+              rel = name.split("/", 1)[1] if "/" in name else name
+              if rel in want:
+                  Path(want[rel]).parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(info) as src, open(want[rel], "wb") as dst:
+                      shutil.copyfileobj(src, dst)
+                  print("extracted", rel)
+              elif rel.endswith(".txt") and "/" not in rel:
+                  Path("prev/readme.txt").write_bytes(z.read(info))
+                  print("extracted readme", rel)
+          PY
+          ls -la bin prev
+
+      - name: Use the latest yt-dlp release
+        shell: bash
+        run: |
+          curl -fsSL -o bin/yt-dlp.exe https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+          ls -la bin
+
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm Y-OGG.spec
+
+      - name: Check version reported by the exe
+        shell: pwsh
+        run: |
+          $out = & .\dist\Y-OGG\Y-OGG.exe --version 2>&1 | Out-String
+          Write-Host "exe --version output: [$out]"
+          if (Test-Path .\dist\Y-OGG\_internal) { Get-ChildItem .\dist\Y-OGG | Select-Object Name, Length | Format-Table }
+
+      - name: Package Y-OGG.zip (same layout as 1.4.0)
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          SHORT=$(python -c "import sys; v=(sys.argv[1] or 'dev').split('.'); print('.'.join(v[:2]))" "$VERSION")
+          python - "$SHORT" <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+          short = sys.argv[1]
+          top = f"Y-OGG {short}"
+          dist = Path("dist/Y-OGG")
+          assert (dist / "Y-OGG.exe").is_file(), "Y-OGG.exe missing"
+          out = Path("release"); out.mkdir(exist_ok=True)
+          skip_names = {"cookies.txt", "yogg_settings.json"}
+          skip_dirs = {"Downloads", "Finished"}
+          with zipfile.ZipFile(out / "Y-OGG.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              for d in ("", "bin/", "Downloads/", "Finished/"):
+                  z.writestr(zipfile.ZipInfo(f"{top}/{d}"), b"")
+              for p in sorted(dist.rglob("*")):
+                  rel = p.relative_to(dist)
+                  if rel.parts[0] in skip_dirs or p.name in skip_names:
+                      continue
+                  if p.name.lower().startswith("deno"):
+                      continue
+                  if p.is_file():
+                      z.write(p, f"{top}/{rel.as_posix()}")
+              for exe in ("ffmpeg.exe", "ffprobe.exe", "yt-dlp.exe"):
+                  z.write(Path("bin") / exe, f"{top}/bin/{exe}")
+              readme = Path("prev/readme.txt")
+              if readme.is_file():
+                  txt = readme.read_text(encoding="utf-8-sig", errors="replace").replace("Y-OGG 1.4", f"Y-OGG {short}")
+                  z.writestr(f"{top}/Прочитай меня.txt", "\ufeff" + txt)
+          names = zipfile.ZipFile(out / "Y-OGG.zip").namelist()
+          for n in names:
+              if n.count("/") <= 2 and "_internal/" not in n or n.startswith(f"{top}/_internal/bin"):
+                  print(n)
+          print(len(names), "entries")
+          PY
+          ls -la release
+
+      - name: Publish GitHub release
+        if: steps.ver.outputs.version != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          TAG="$VERSION"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then TAG="$GITHUB_REF_NAME"; fi
+          SHORT=$(python -c "import sys; print('.'.join(sys.argv[1].split('.')[:2]))" "$VERSION")
+          cat > notes.md <<EOF
+          ## Y-OGG $SHORT
+
+          **Исправлено:**
+          - YouTube снова скачивается: программа больше не заставляет yt-dlp использовать клиенты web/ios/android, которые теперь отдают только картинки («Requested format is not available»).
+          - Если на компьютере нет JS-движка для YouTube (Deno/Node), Y-OGG один раз сам скачает Deno в папку bin.
+          - Если yt-dlp устарел (старше ноября 2026), он обновляется перед скачиванием с YouTube.
+          - Понятнее сообщения об ошибках YouTube.
+
+          Обновление с 1.4 приходит само: при запуске программа спросит «Доступна версия $SHORT. Обновить?». cookies.txt, папки Downloads и Finished не трогаются.
+          EOF
+          sed -i 's/^          //' notes.md
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/Y-OGG.zip -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --latest --notes-file notes.md --title "Y-OGG $SHORT"
+          else
+            gh release create "$TAG" release/Y-OGG.zip -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --notes-file notes.md --title "Y-OGG $SHORT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Y-OGG-zip
+          path: release/Y-OGG.zip
